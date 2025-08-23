@@ -45,6 +45,9 @@ class Comment(models.Model):
         return f'Comment by {self.author.email} on {self.post}'
 
 class Reaction(models.Model):
+
+
+
     class ReactionType(models.TextChoices):
         LIKE = 'LIKE', 'Like'
         LOVE = 'LOVE', 'Love'
@@ -62,3 +65,18 @@ class Reaction(models.Model):
 
     def __str__(self):
         return f'{self.user.email} reacted {self.reaction_type} to post {self.post.id}'
+    
+
+class CommentReaction(models.Model):
+    comment = models.ForeignKey(Comment, on_delete=models.CASCADE, related_name='reactions')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='comment_reactions')
+    reaction_type = models.CharField(max_length=10, choices=Reaction.ReactionType.choices) # Re-use choices from Post Reaction
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('comment', 'user')
+
+    def __str__(self):
+        return f'{self.user.email} reacted {self.reaction_type} to comment {self.comment.id}'
+    
+

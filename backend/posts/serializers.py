@@ -2,7 +2,8 @@
 
 from rest_framework import serializers
 from django.db.models import Count
-from .models import Post, Hashtag, Comment, Reaction
+from .models import Post, Hashtag, Comment, Reaction, CommentReaction
+from users.models import Follow
 from users.serializers import UserSerializer
 
 class HashtagSerializer(serializers.ModelSerializer):
@@ -19,15 +20,29 @@ class ReactionSerializer(serializers.ModelSerializer):
 class CommentSerializer(serializers.ModelSerializer):
     author = UserSerializer(read_only=True)
     replies = serializers.SerializerMethodField()
+    reactions = serializers.SerializerMethodField()
+    is_hyped = serializers.SerializerMethodField()
 
     class Meta:
         model = Comment
-        fields = ['id', 'author', 'content', 'parent', 'replies', 'created_at']
+        fields = ['id', 'author', 'content', 'parent', 'replies', 
+                  'created_at', 'reactions', 'is_hyped'] # UPDATED
 
     def get_replies(self, obj):
         if obj.replies.exists():
-            return CommentSerializer(obj.replies.all(), many=True).data
+            return CommentSerializer(obj.replies.all(), many=True, context=self.context).data
         return None
+
+    # NEW: Method to get reaction counts for the comment
+    def get_reactions(self, obj):
+        return obj.reactions.values_list('reaction_type').annotate(count=Count('reaction_type')).values('reaction_type', 'count')
+
+    # NEW: Method to check if the current user hyped this comment
+    def get_is_hyped(self, obj):
+        user = self.context['request'].user
+        if user.is_authenticated:
+            return CommentReaction.objects.filter(comment=obj, user=user, reaction_type='LIKE').exists()
+        return False
 
 class PostSerializer(serializers.ModelSerializer):
     author = UserSerializer(read_only=True)
@@ -39,25 +54,37 @@ class PostSerializer(serializers.ModelSerializer):
     )
     comments = serializers.SerializerMethodField()
     reactions = serializers.SerializerMethodField()
-    # UPDATED: media_file is now read-only, its URL will be included automatically
-    media_file = serializers.FileField(read_only=True)
+    media_file = serializers.SerializerMethodField()
     share_count = serializers.IntegerField(read_only=True)
+    # NEW: Add a field to check if the current user has hyped the post
+    is_hyped = serializers.SerializerMethodField()
 
     class Meta:
         model = Post
-        # UPDATED: Changed media_url to media_file
-        fields = ['id', 'author', 'content', 'media_type', 'media_file', 'hashtags', 'comments', 'reactions', 'created_at', 'share_count']
-
+        # UPDATED: Add 'is_hyped' to the fields list
+        fields = ['id', 'author', 'content', 'media_type', 'media_file', 'hashtags', 
+                'comments', 'reactions', 'share_count', 'created_at', 'is_hyped']
+    def get_media_file(self, obj):
+        if obj.media_file:
+            request = self.context.get('request')
+            return request.build_absolute_uri(obj.media_file.url)
+        return None
     def get_comments(self, obj):
         top_level_comments = obj.comments.filter(parent__isnull=True)
-        return CommentSerializer(top_level_comments, many=True).data
+        return CommentSerializer(top_level_comments, many=True, context=self.context).data
 
     def get_reactions(self, obj):
         return obj.reactions.values_list('reaction_type').annotate(count=Count('reaction_type')).values('reaction_type', 'count')
 
+    # NEW: Method to get the hype status for the current user
+    def get_is_hyped(self, obj):
+        user = self.context['request'].user
+        if user.is_authenticated:
+            return Reaction.objects.filter(post=obj, user=user, reaction_type='LIKE').exists()
+        return False
+
     def create(self, validated_data):
         hashtag_data = validated_data.pop('hashtags', [])
-        # NEW: Handle file data from the context
         request = self.context.get('request')
         media_file = request.FILES.get('media_file')
         

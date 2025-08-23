@@ -1,15 +1,16 @@
-from django.shortcuts import render
-
-# Create your views here.
 # backend/users/views.py
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework import status
+from rest_framework import status, generics
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
-from .serializers import EmailSerializer, VerifyOTPSerializer, UserSerializer
-from .models import User
+from django.db.models import Q
+from .serializers import EmailSerializer, VerifyOTPSerializer, UserSerializer, UserProfileUpdateSerializer
+from .models import User, Follow
 import random
+from django.core.cache import cache
 
 class RequestOTPView(APIView):
     def post(self, request):
@@ -18,13 +19,9 @@ class RequestOTPView(APIView):
             email = serializer.validated_data['email']
             otp = ''.join([str(random.randint(0, 9)) for _ in range(6)])
 
-            # For development: print OTP to console
-            # In production: you would email this OTP to the user
             print(f"OTP for {email}: {otp}")
 
-            # Store the OTP in the user's session
-            request.session['otp'] = otp
-            request.session['otp_email'] = email
+            cache.set(f'otp_{email}', otp, timeout=300)
 
             return Response({"message": "OTP sent successfully."}, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -37,18 +34,14 @@ class VerifyOTPView(APIView):
             email = serializer.validated_data['email']
             otp = serializer.validated_data['otp']
 
-            # Retrieve OTP from session
-            session_otp = request.session.get('otp')
-            session_email = request.session.get('otp_email')
-
-            if session_otp is None or session_email is None:
+            cached_otp = cache.get(f'otp_{email}')
+            
+            if cached_otp is None:
                 return Response({"error": "OTP not found or expired."}, status=status.HTTP_400_BAD_REQUEST)
             
-            if email != session_email or otp != session_otp:
-                return Response({"error": "Invalid OTP or email."}, status=status.HTTP_400_BAD_REQUEST)
+            if otp != cached_otp:
+                return Response({"error": "Invalid OTP."}, status=status.HTTP_400_BAD_REQUEST)
             
-            # OTP is correct, find or create the user
-            # We use a default username based on the email prefix
             username = email.split('@')[0]
             user, created = User.objects.get_or_create(
                 email=email,
@@ -59,13 +52,11 @@ class VerifyOTPView(APIView):
                 user.is_verified = True
                 user.save()
 
-            # Clean up session
-            del request.session['otp']
-            del request.session['otp_email']
+            cache.delete(f'otp_{email}')
 
-            # Generate JWT tokens
             refresh = RefreshToken.for_user(user)
-            user_serializer = UserSerializer(user)
+            # Pass the request context to the serializer
+            user_serializer = UserSerializer(user, context={'request': request})
 
             return Response({
                 'user': user_serializer.data,
@@ -74,3 +65,64 @@ class VerifyOTPView(APIView):
             }, status=status.HTTP_200_OK)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+class UserDetailView(generics.RetrieveAPIView):
+    queryset = User.objects.all()
+    serializer_class = UserSerializer
+    permission_classes = [AllowAny]
+    lookup_field = 'username'
+
+class CurrentUserView(generics.RetrieveAPIView):
+    serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_object(self):
+        return self.request.user
+
+# backend/users/views.py
+
+class UpdateUserView(generics.UpdateAPIView):
+    serializer_class = UserProfileUpdateSerializer
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def get_object(self):
+        return self.request.user
+
+    def update(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+
+        # IMPORTANT: Return the data using the READ serializer to get full URLs
+        read_serializer = UserSerializer(instance, context={'request': request})
+        return Response(read_serializer.data)
+
+class FollowUserView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, username, format=None):
+        try:
+            user_to_follow = User.objects.get(username=username)
+        except User.DoesNotExist:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+
+        if user_to_follow == request.user:
+            return Response({'error': 'You cannot follow yourself.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        follow, created = Follow.objects.get_or_create(follower=request.user, followed=user_to_follow)
+
+        if not created:
+            follow.delete()
+            return Response({'status': 'unfollowed'})
+        
+        return Response({'status': 'followed'})
+
+class UserSuggestionView(generics.ListAPIView):
+    serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        following = Follow.objects.filter(follower=self.request.user).values_list('followed_id', flat=True)
+        return User.objects.exclude(Q(id=self.request.user.id) | Q(id__in=following))[:10]
